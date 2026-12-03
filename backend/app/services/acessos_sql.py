@@ -28,8 +28,9 @@ oito no modelo de LISTA DE BLOQUEIO (regra de baixo com a credencial salva; quem
 entra tem linha SEM credencial). A API deduz o modelo pela existencia da linha
 padrao e age de acordo: bloquear/liberar no modelo de bloqueio nao exige senha
 nenhuma; liberar no modelo de permissao exige a credencial remota em
-PORTAL_SQL_IAM_LINKED_CREDS. ERP/ERP_QAS/QAS ficaram de fora por decisao do Kevin: a
-tela mostra "aberto" e nao mexe.
+PORTAL_SQL_IAM_LINKED_CREDS. Em 13/11/2026 ERP, ERP_QAS e ERP_DEV entraram no modelo de
+LISTA DE PERMISSAO (script 17 do Kevin); so QAS e QAS TESTE seguem "abertos": a
+tela mostra e nao mexe.
 
 Privilegio
 ----------
@@ -61,6 +62,7 @@ from app.services import email_graph as mail
 
 SERVIDOR = "SRV-SQL"
 SERVIDOR_ENDERECO = "10.0.0.10"
+PAGINA = "/usuarios-sql"
 AUDIT_NOME = "Portal_Logins"
 
 # Nome de login: letra, depois letras/digitos/_ . - ; 3 a 64. Sem espaco, sem
@@ -77,8 +79,15 @@ PAPEIS: dict[str, list[str]] = {
 ROTULO_PAPEL = {"leitura": "Leitura", "escrita": "Leitura e escrita", "dono": "Dono do banco", "outro": "Outro", "sem": "Sem papel"}
 
 BANCOS_SISTEMA = {"master", "model", "msdb", "tempdb", "distribution"}
-# Familia ERP: fora do controle por decisao do Kevin (04/11/2026).
-LS_ABERTOS = {"ERP", "ERP_QAS", "QAS", "QAS TESTE"}
+# Fora do controle por decisao do Kevin. ERP/ERP_QAS/ERP_DEV sairam daqui em 13/11/2026
+# (viraram lista de permissao no servidor); QAS e QAS TESTE seguem abertos.
+LS_ABERTOS = {"QAS", "QAS TESTE"}
+# Fora da TELA (nao aparecem em lugar nenhum: gaveta, visao, Excel, Views). 13/11/2026 (Kevin):
+# o HANA de QAS nao responde (7303 ate como sa) -- "se ninguem consegue consultar, nao tem porque
+# aparecer". No banco ja estao com a lista do ERP (script 22). Voltou? tirar daqui e de LS_ABERTOS.
+# LOOP_VIEWS (16/11/2026): o "salto" das views _USUARIO (aponta para o proprio servidor); quem cuida dos
+# logins dele e a DBA_Monitor.dbo.p_view_usuario_sincronizar, nao a tela.
+LS_OCULTOS = {"QAS", "QAS TESTE", "LOOP_VIEWS"}
 # Logins que a tela lista mas nao desativa, nao reseta e nao exclui.
 PROTEGIDOS_EXATOS = {"sa"}
 PROTEGIDOS_PREFIXO = ("svc_", "portal_", "##", "NT ")
@@ -196,7 +205,7 @@ def plano_bancos(atual: dict[str, list[str]], desejado: dict[str, str]) -> list[
 
 
 def modelo_do_ls(nome: str, tem_padrao: bool) -> str:
-    """aberto (familia ERP, nao controlado) / bloqueio (padrao existe; linha sem
+    """aberto (QAS/QAS TESTE, nao controlado) / bloqueio (padrao existe; linha sem
     credencial = bloqueado) / permissao (sem padrao; linha com credencial = liberado)."""
     if nome in LS_ABERTOS:
         return "aberto"
@@ -246,6 +255,68 @@ def situacao_rm(chapa: Optional[str], ficha: Optional[dict]) -> Optional[str]:
     return "ativo" if ficha.get("tem_ativa") else "desligado"
 
 
+def estado_ferias(rm_situacao: Optional[str], em_ferias: bool, excecao: bool, desativado: bool,
+                  desativado_ferias_em: Any) -> Optional[str]:
+    """Ferias do login (Kevin, 07/11/2026): "ativo" = de ferias com o login aberto,
+    "bloqueado" = de ferias e desativado, "voltou" = desativado NAS ferias, que acabaram.
+    Desativado por outro motivo nao vira "voltou". A excecao cala tudo."""
+    if excecao or rm_situacao != "ativo":
+        return None
+    if em_ferias:
+        return "bloqueado" if desativado else "ativo"
+    return "voltou" if desativado and desativado_ferias_em else None
+
+
+def recusa_lote(acao: str, x: dict) -> Optional[str]:
+    """Por que esse login nao entra nessa acao em lote; None = pode. Conta de servico e
+    sysadmin nunca; a exclusao, que nao tem volta, so para desligado; ferias so desativa."""
+    if x["protegido"]:
+        return "conta de servico, sysadmin ou Windows"
+    p = x.get("pessoa") or {}
+    desligado = p.get("rm_situacao") == "desligado" and not p.get("excecao_desligado")
+    if acao == "excluir":
+        return None if desligado else "so desligado no RM pode ser excluido em lote"
+    if acao == "desativar":
+        if x["desativado"]:
+            return "ja esta desativado"
+        return None if desligado or x.get("ferias") == "ativo" else "so desligado ou de ferias pode ser desativado em lote"
+    if acao == "ativar":
+        return None if x.get("ferias") == "voltou" else "nao foi desativado em ferias ja encerradas"
+    return "acao desconhecida"
+
+
+def alertas_de(cadastro: list[dict], rm: dict[str, dict], logins: dict[str, dict]) -> list[dict]:
+    """Os avisos do sino a partir de cadastro, RM e logins. So login de pessoa vinculada
+    por chapa: a tela nao tem como saber quem e o dono dos outros."""
+    itens: list[dict] = []
+
+    def item(login: str, status_: str, titulo: str, detalhe: str, quando: Any) -> None:
+        itens.append({"tipo": "acesso", "status": status_, "pagina": PAGINA, "job": login, "titulo": titulo, "detalhe": detalhe,
+                      "quando": str(quando)[:10] if quando else None, "tem_log": False, "href": f"{PAGINA}?login={login}"})
+
+    for c in cadastro:
+        nome = c["login_name"]
+        l = logins.get(nome)
+        if not l or protegido(nome, bool(l.get("sysadmin"))) or c.get("generico"):
+            continue
+        ficha = rm.get(nome)
+        sit = situacao_rm(c.get("chapa"), ficha)
+        desativado = bool(l.get("is_disabled"))
+        rotulo = c.get("nome") or nome
+        if sit == "desligado" and not desativado and not c.get("excecao_desligado"):
+            item(nome, "acesso_desligado", f"{rotulo}: desligado com login ativo no SQL Server",
+                 f"Login {nome}: ficha demitida no RM", (ficha or {}).get("demissao"))
+            continue
+        fer = estado_ferias(sit, bool((ficha or {}).get("em_ferias")), bool(c.get("excecao_desligado")), desativado, c.get("desativado_ferias_em"))
+        if fer == "ativo":
+            item(nome, "acesso_ferias", f"{rotulo}: de ferias com login ativo no SQL Server",
+                 f"Login {nome}: de ferias no RM", (ficha or {}).get("ferias_de"))
+        elif fer == "voltou":
+            item(nome, "acesso_volta_ferias", f"{rotulo}: voltou de ferias e segue desativado no SQL Server",
+                 f"Login {nome}: nao esta mais de ferias no RM; ative o login", c.get("desativado_ferias_em"))
+    return itens
+
+
 def faixa_de(ultimo: Optional[datetime], agora: datetime) -> str:
     if ultimo is None:
         return "nunca"
@@ -286,16 +357,19 @@ def credenciais_linked() -> dict[str, dict]:
 
 
 # ---------------------------------------------------------------- conexao
-def _conectar(database: str = "master"):
+def _conectar(database: str = "master", timeout: int = 90, appname: Optional[str] = None):
+    """timeout=0 = sem limite (so a conversao de view em segundo plano usa: view grande passa de 90 s).
+    appname vira o program_name da sessao no SQL Server (qualquer replica da API enxerga quem esta rodando)."""
     import pymssql  # import local: sem credencial o modulo nem e usado
 
     s = get_settings()
     if not s.sql_iam_configurado:
         raise FonteNaoConfigurada()
+    extra = {"appname": appname[:128]} if appname else {}
     return pymssql.connect(
         server=s.sql_comercial_host, port=str(s.sql_comercial_port),
         user=s.sql_iam_user, password=s.sql_iam_password, database=database,
-        login_timeout=8, timeout=90, charset="UTF-8", autocommit=True,
+        login_timeout=8, timeout=timeout, charset="UTF-8", autocommit=True, **extra,
     )
 
 
@@ -362,14 +436,22 @@ SELECT s.name AS ls, s.provider, s.data_source,
 FROM sys.servers s
 LEFT JOIN sys.linked_logins ll ON ll.server_id = s.server_id
 LEFT JOIN sys.server_principals p ON p.principal_id = ll.local_principal_id
-WHERE s.is_linked = 1
+WHERE s.is_linked = 1""" + "".join(f" AND s.name <> N'{n}'" for n in sorted(LS_OCULTOS)) + """
 ORDER BY s.name
 """
-_SQL_RM_SITUACAO = """
+# Ficha viva de ferias: hoje dentro das ferias programadas (o historico de ferias da copia
+# parou em 2021). O 'F' sozinho nao basta (11/11/2026): o RM deixa o 'F' depois das ferias e
+# ate em ficha sem periodo programado. Mesma regra da tela Usuarios Power Embedded.
+_EM_FERIAS = ("f.CODSITUACAO <> 'D' AND CONVERT(date, GETDATE()) "
+              "BETWEEN TRY_CONVERT(date, f.INICPROGFERIAS1) AND TRY_CONVERT(date, f.FIMPROGFERIAS1)")
+_SQL_RM_SITUACAO = f"""
 SELECT c.login_name,
        MAX(CASE WHEN f.CODSITUACAO <> 'D' THEN 1 ELSE 0 END) AS tem_ativa,
        COUNT(*) AS fichas,
-       MAX(f.DATADEMISSAO) AS demissao
+       MAX(f.DATADEMISSAO) AS demissao,
+       MAX(CASE WHEN {_EM_FERIAS} THEN 1 ELSE 0 END) AS em_ferias,
+       MAX(CASE WHEN {_EM_FERIAS} THEN TRY_CONVERT(date, f.INICPROGFERIAS1) END) AS ferias_de,
+       MAX(CASE WHEN {_EM_FERIAS} THEN TRY_CONVERT(date, f.FIMPROGFERIAS1) END) AS ferias_ate
 FROM DBA_Monitor.dbo.acesso_sql_cadastro c
 JOIN BancoRH.dbo.RGI_PFUNC f
   ON f.CHAPA COLLATE Latin1_General_CI_AS = c.chapa COLLATE Latin1_General_CI_AS
@@ -422,7 +504,10 @@ def _coletar_acessos(cur) -> None:
 
 _COLUNAS_NOVAS = {"excecao_desligado": "CONVERT(bit, 0) AS excecao_desligado",
                   "generico": "CONVERT(bit, 0) AS generico",
-                  "finalidade": "CONVERT(nvarchar(200), NULL) AS finalidade"}
+                  "finalidade": "CONVERT(nvarchar(200), NULL) AS finalidade",
+                  "desativado_ferias_em": "CONVERT(datetime2(0), NULL) AS desativado_ferias_em"}
+_SQL_COLUNA_FERIAS = ("IF COL_LENGTH('DBA_Monitor.dbo.acesso_sql_cadastro', 'desativado_ferias_em') IS NULL "
+                      "ALTER TABLE DBA_Monitor.dbo.acesso_sql_cadastro ADD desativado_ferias_em datetime2(0) NULL")
 
 
 def _colunas_cadastro(cur) -> list[str]:
@@ -466,7 +551,8 @@ def _ler_visao(cur) -> dict:
     try:
         # Colunas que chegaram depois do primeiro setup (excecao_desligado no v2,
         # generico/finalidade no v3): antes delas a tela nao pode cair, entao o
-        # SELECT se adapta ao que existe.
+        # SELECT se adapta ao que existe. A coluna de ferias (07/11) nasce aqui mesmo.
+        cur.execute(_SQL_COLUNA_FERIAS)
         cur.execute(f"SELECT {', '.join(_colunas_cadastro(cur))} FROM DBA_Monitor.dbo.acesso_sql_cadastro")
         cadastro = {r["login_name"]: r for r in _linhas(cur)}
         # situacao no RM de quem tem chapa: desligado = CODSITUACAO 'D' em TODAS as fichas
@@ -534,12 +620,18 @@ def _ler_visao(cur) -> dict:
                       "rm_situacao": None if pes.get("generico") else situacao_rm(pes.get("chapa"), sit),
                       "rm_demissao": None if pes.get("generico") else (sit.get("demissao") if sit else None),
                       "excecao_desligado": bool(pes.get("excecao_desligado")),
-                      "generico": bool(pes.get("generico")), "finalidade": pes.get("finalidade")}
+                      "generico": bool(pes.get("generico")), "finalidade": pes.get("finalidade"),
+                      "rm_ferias_de": (sit or {}).get("ferias_de"), "rm_ferias_ate": (sit or {}).get("ferias_ate")}
         sysadmin = bool(l["sysadmin"])
+        prot = protegido(nome, sysadmin) or tipo != "sql"
+        ferias = None
+        if pessoa and not prot:
+            ferias = estado_ferias(pessoa["rm_situacao"], bool((sit or {}).get("em_ferias")), pessoa["excecao_desligado"],
+                                   bool(l["is_disabled"]), pes.get("desativado_ferias_em"))
         saida.append({
             "login": nome, "tipo": tipo, "desativado": bool(l["is_disabled"]), "travado": bool(l["travado"]),
             "sysadmin": sysadmin, "roles_servidor": roles_srv.get(nome, []),
-            "protegido": protegido(nome, sysadmin) or tipo != "sql",
+            "protegido": prot, "ferias": ferias,
             "criado_em": l["create_date"], "senha_em": l["senha_em"], "must_change": bool(l["must_change"]),
             "expiracao": bool(l["is_expiration_checked"]), "politica": bool(l["is_policy_checked"]),
             "bancos": banco_lista,
@@ -853,14 +945,35 @@ async def vincular_pessoa(q: Quem, login: str, nome: Optional[str], email: Optio
     return {"ok": True}
 
 
-async def situacao(q: Quem, login: str, desativar: bool) -> dict:
-    def fn(cur):
-        _exigir_login_sql(cur, login, "desativa" if desativar else "ativa")
-        cur.execute(f"ALTER LOGIN {ident(login)} {'DISABLE' if desativar else 'ENABLE'}")
-        n = _derrubar_sessoes(cur, login) if desativar else 0
-        _evento(cur, q, "desativar" if desativar else "ativar", login, f"{n} sessao(oes) derrubada(s)" if n else "")
+def _em_ferias(cur, login: str) -> bool:
+    cur.execute("SELECT TOP 1 1 AS x FROM DBA_Monitor.dbo.acesso_sql_cadastro c JOIN BancoRH.dbo.RGI_PFUNC f "
+                "ON f.CHAPA COLLATE Latin1_General_CI_AS = c.chapa COLLATE Latin1_General_CI_AS "
+                f"WHERE c.login_name = %s AND {_EM_FERIAS}", (login,))
+    return bool(_linhas(cur))
 
-    await em_thread(fn)
+
+def _marcar_ferias(cur, login: str, desativando: bool) -> None:
+    """Guarda se o login foi desativado nas ferias: e o que permite avisar na volta sem
+    confundir com quem foi desativado por outro motivo. Sem cadastro, nao marca nada."""
+    try:
+        cur.execute(_SQL_COLUNA_FERIAS)
+        marca = desativando and _em_ferias(cur, login)
+        cur.execute("UPDATE DBA_Monitor.dbo.acesso_sql_cadastro SET desativado_ferias_em = "
+                    f"{'SYSDATETIME()' if marca else 'NULL'} WHERE login_name = %s", (login,))
+    except Exception as exc:  # noqa: BLE001 -- a marca nao pode desfazer o que ja foi feito no login
+        logger.warning("marca de ferias ({}): {}", login, str(exc)[:160])
+
+
+def _situacao_um(cur, q: Quem, login: str, desativar: bool) -> None:
+    _exigir_login_sql(cur, login, "desativa" if desativar else "ativa")
+    cur.execute(f"ALTER LOGIN {ident(login)} {'DISABLE' if desativar else 'ENABLE'}")
+    n = _derrubar_sessoes(cur, login) if desativar else 0
+    _marcar_ferias(cur, login, desativar)
+    _evento(cur, q, "desativar" if desativar else "ativar", login, f"{n} sessao(oes) derrubada(s)" if n else "")
+
+
+async def situacao(q: Quem, login: str, desativar: bool) -> dict:
+    await em_thread(lambda cur: _situacao_um(cur, q, login, desativar))
     return {"ok": True}
 
 
@@ -871,6 +984,7 @@ async def resetar_senha(q: Quem, login: str, enviar_email: bool) -> dict:
         _exigir_login_sql(cur, login, "reseta")
         cur.execute(f"ALTER LOGIN {ident(login)} WITH PASSWORD = {lit(senha)} MUST_CHANGE, CHECK_POLICY = ON, CHECK_EXPIRATION = ON")
         cur.execute(f"ALTER LOGIN {ident(login)} ENABLE")
+        _marcar_ferias(cur, login, False)
         _evento(cur, q, "resetar_senha", login)
         cur.execute("SELECT email, nome FROM DBA_Monitor.dbo.acesso_sql_cadastro WHERE login_name = %s", (login,))
         rows = _linhas(cur)
@@ -886,24 +1000,89 @@ async def resetar_senha(q: Quem, login: str, enviar_email: bool) -> dict:
     return {"ok": True, "senha_temporaria": senha, "email": resultado_email, "email_destino": email}
 
 
+def _excluir_um(cur, q: Quem, login: str) -> list[str]:
+    _exigir_login_sql(cur, login, "exclui")
+    validos = _bancos_validos(cur)
+    atual = _membros_de(cur, login, validos)
+    feitos = _aplicar_bancos(cur, login, [("remover_usuario", b, None) for b in atual])
+    _, linhas = _modelos_e_linhas(cur)
+    for ls in linhas.get(login, {}):
+        cur.execute(f"EXEC sp_droplinkedsrvlogin @rmtsrvname = {lit(ls)}, @locallogin = {lit(login)}")
+    n = _derrubar_sessoes(cur, login)
+    if n:
+        feitos.append(f"{n} sessao(oes) derrubada(s)")
+    cur.execute(f"DROP LOGIN {ident(login)}")
+    cur.execute("DELETE FROM DBA_Monitor.dbo.acesso_sql_cadastro WHERE login_name = %s", (login,))
+    _evento(cur, q, "excluir", login, "; ".join(feitos))
+    return feitos
+
+
 async def excluir(q: Quem, login: str) -> dict:
     def fn(cur):
-        _exigir_login_sql(cur, login, "exclui")
-        validos = _bancos_validos(cur)
-        atual = _membros_de(cur, login, validos)
-        feitos = _aplicar_bancos(cur, login, [("remover_usuario", b, None) for b in atual])
-        _, linhas = _modelos_e_linhas(cur)
-        for ls in linhas.get(login, {}):
-            cur.execute(f"EXEC sp_droplinkedsrvlogin @rmtsrvname = {lit(ls)}, @locallogin = {lit(login)}")
-        n = _derrubar_sessoes(cur, login)
-        if n:
-            feitos.append(f"{n} sessao(oes) derrubada(s)")
-        cur.execute(f"DROP LOGIN {ident(login)}")
-        cur.execute("DELETE FROM DBA_Monitor.dbo.acesso_sql_cadastro WHERE login_name = %s", (login,))
-        _evento(cur, q, "excluir", login, "; ".join(feitos))
-        return feitos
+        if _em_ferias(cur, login):
+            raise Invalido("Quem esta de ferias so pode ser desativado, nao excluido.", "ferias")
+        return _excluir_um(cur, q, login)
 
     return {"ok": True, "feitos": await em_thread(fn)}
+
+
+async def lote(q: Quem, acao: str, logins: Sequence[str]) -> dict:
+    """Mesma acao em varios logins. A regra de quem entra e conferida aqui, nao so na tela;
+    um login que falha nao para os outros, e a tela mostra quem falhou."""
+    dados = await visao()
+    por_login = {x["login"]: x for x in dados["logins"]}
+    falhas: list[dict] = []
+    alvos: list[dict] = []
+    for nome in dict.fromkeys(logins):
+        x = por_login.get(nome)
+        recusa = "login nao existe mais" if x is None else recusa_lote(acao, x)
+        if recusa:
+            falhas.append({"login": nome, "nome": ((x or {}).get("pessoa") or {}).get("nome") or nome, "erro": recusa})
+        else:
+            alvos.append(x)
+
+    def fn(cur):
+        feitos: list[str] = []
+        for x in alvos:
+            nome = x["login"]
+            try:
+                if acao == "excluir":
+                    _excluir_um(cur, q, nome)
+                else:
+                    _situacao_um(cur, q, nome, acao == "desativar")
+                feitos.append(nome)
+            except Exception as exc:  # noqa: BLE001
+                det = exc.detail if isinstance(exc, HTTPException) else None
+                msg = det.get("message") if isinstance(det, dict) else str(exc)
+                logger.warning("Acessos SQL: lote {} falhou em {}: {}", acao, nome, str(msg)[:200])
+                falhas.append({"login": nome, "nome": (x.get("pessoa") or {}).get("nome") or nome, "erro": str(msg)[:300]})
+        return feitos
+
+    feitos = await em_thread(fn) if alvos else []
+    return {"ok": not falhas, "acao": acao, "feitos": feitos, "falhas": falhas}
+
+
+async def alertas_sino() -> list[dict]:
+    """Avisos do sino. Leve de proposito: o sino bate a cada 5 min em cada admin, entao nao
+    usa a visao inteira, que varre todos os bancos. Nunca levanta."""
+    def fn(cur):
+        cur.execute(_SQL_COLUNA_FERIAS)
+        cur.execute(f"SELECT {', '.join(_colunas_cadastro(cur))} FROM DBA_Monitor.dbo.acesso_sql_cadastro")
+        cadastro = _linhas(cur)
+        cur.execute(_SQL_RM_SITUACAO)
+        rm = {r["login_name"]: r for r in _linhas(cur)}
+        cur.execute("SELECT name, is_disabled, ISNULL(IS_SRVROLEMEMBER('sysadmin', name), 0) AS sysadmin "
+                    "FROM sys.server_principals WHERE type = 'S'")
+        return cadastro, rm, {r["name"]: r for r in _linhas(cur)}
+
+    try:
+        cadastro, rm, logins = await em_thread(fn)
+    except FonteNaoConfigurada:
+        return []
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Acessos SQL: sino sem dados: {}", str(exc)[:200])
+        return []
+    return alertas_de(cadastro, rm, logins)
 
 
 async def gravar_config(q: Quem, dias_inatividade: Optional[int], desativar_desligados: Optional[bool]) -> dict:
@@ -996,10 +1175,11 @@ def _aba(wb, titulo: str, subtitulo: str, colunas: list[Coluna], linhas: list[li
     return ws
 
 
-def montar_xlsx(dados: dict) -> bytes:
-    """Quatro abas a partir da visao: Logins (uma linha por login, com tudo que a
+def montar_xlsx(dados: dict, views: Optional[list[list]] = None) -> bytes:
+    """Abas a partir da visao: Logins (uma linha por login, com tudo que a
     tela mostra), Bancos (login x banco x papel), Servidores vinculados (login x
-    servidor x situacao) e Historico (o que a tela e os jobs fizeram)."""
+    servidor x situacao), Views liberadas (13/11/2026: acesso individual a views de
+    servidor vinculado, com quem liberou, quem pediu e o motivo) e Historico."""
     import io as _io
     from openpyxl import Workbook
 
@@ -1059,6 +1239,14 @@ def montar_xlsx(dados: dict) -> bytes:
     _aba(wb, "Servidores vinculados", "Uma linha por login e servidor vinculado", [
         ("Login", 24, "txt"), ("Pessoa", 32, "txt"), ("Servidor vinculado", 28, "txt"), ("Situação", 16, "txt"),
     ], linhas_s)
+    if views is not None:
+        _aba(wb, "Views liberadas", "Acesso individual (GRANT SELECT) a views que leem servidor vinculado; a view liberada lê uma tabela atualizada de hora em hora", [
+            ("Banco", 18, "txt"), ("Esquema", 9, "txt"), ("View", 32, "txt"), ("Login", 24, "txt"), ("Pessoa", 30, "txt"),
+            ("Servidor vinculado", 22, "txt"), ("Situação da view", 30, "txt"), ("Última carga", 18, "data"), ("Linhas", 10, "int"),
+            ("Erro na carga", 30, "txt"), ("View liberada em", 18, "data"), ("View liberada por", 28, "txt"),
+            ("Pedido por (view)", 22, "txt"), ("Motivo (view)", 36, "txt"),
+            ("Login liberado em", 18, "data"), ("Login liberado por", 28, "txt"), ("Pedido por (login)", 22, "txt"), ("Motivo (login)", 36, "txt"),
+        ], views)
     _aba(wb, "Histórico", "O que a tela e os jobs fizeram, por quem e quando", [
         ("Quando", 18, "data"), ("Quem", 32, "txt"), ("Ação", 22, "txt"), ("Login", 24, "txt"), ("Detalhe", 80, "txt"),
     ], [[e.get("em"), e.get("por"), e.get("acao"), e.get("login_alvo"), e.get("detalhe")] for e in dados.get("eventos", [])])

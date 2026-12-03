@@ -18,7 +18,7 @@ DBA_Monitor.dbo.acesso_sql_evento com o e-mail de quem fez.
 """
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 from app.core.permissions import is_page_allowed, require_page, resolve_access
 from app.core.security import CurrentUser, UserContext
 from app.services import acessos_sql as svc
+from app.services import acessos_sql_views as views_erp
 
 PAGINA = "/usuarios-sql"
 PERM_EDITAR = f"{PAGINA}/editar"
@@ -71,8 +72,25 @@ class PessoaIn(BaseModel):
     finalidade: Optional[str] = Field(default=None, max_length=200)
 
 
+class LoteIn(BaseModel):
+    acao: Literal["desativar", "ativar", "excluir"]
+    logins: list[str] = Field(min_length=1, max_length=300)
+
+
 class ResetIn(BaseModel):
     enviar_email: bool = True
+
+
+class ViewAcessosIn(BaseModel):
+    """Liberacao individual de uma view do ERP: a lista final de logins com GRANT SELECT.
+    Pedido por e motivo sao obrigatorios (auditoria, Kevin 13/11/2026)."""
+    logins: list[str] = Field(default_factory=list, max_length=300)
+    pedido_por: str = Field(..., min_length=2, max_length=200)
+    motivo: str = Field(..., min_length=3, max_length=500)
+
+
+class ViewDesfazerIn(BaseModel):
+    motivo: str = Field(..., min_length=3, max_length=500)
 
 
 class ConfigIn(BaseModel):
@@ -117,10 +135,15 @@ async def visao(user: UserContext = CurrentUser) -> dict:
 
 @router.get("/excel")
 async def excel(user: UserContext = CurrentUser) -> Response:
-    """A planilha do controle (Logins, Bancos, Servidores vinculados, Historico). Ver basta."""
+    """A planilha do controle (Logins, Bancos, Servidores vinculados, Views liberadas, Historico). Ver basta."""
     dados = await svc.visao()
+    try:
+        views = views_erp.linhas_excel(await views_erp.listar(), dados.get("logins") or [])
+    except Exception as exc:  # noqa: BLE001 -- a planilha sai sem a aba, nao falha inteira
+        svc.logger.warning("Excel sem a aba Views liberadas: {}", str(exc)[:160])
+        views = None
     nome = svc.nome_arquivo(dados["gerado_em"])
-    return Response(content=svc.montar_xlsx(dados), media_type=XLSX,
+    return Response(content=svc.montar_xlsx(dados, views), media_type=XLSX,
                     headers={"Content-Disposition": f'attachment; filename="{nome}"'})
 
 
@@ -156,6 +179,13 @@ async def pessoa(login: str, corpo: PessoaIn = Body(...), user: UserContext = Cu
                                      corpo.generico, corpo.finalidade)
 
 
+@router.post("/lote")
+async def lote(corpo: LoteIn = Body(...), user: UserContext = CurrentUser) -> dict:
+    """Desligados: desativar ou excluir. Ferias: desativar. Voltaram das ferias: ativar."""
+    q = await _quem(user)
+    return await svc.lote(q, corpo.acao, corpo.logins)
+
+
 @router.post("/logins/{login}/desativar")
 async def desativar(login: str, user: UserContext = CurrentUser) -> dict:
     q = await _quem(user)
@@ -184,3 +214,38 @@ async def excluir(login: str, user: UserContext = CurrentUser) -> dict:
 async def config(corpo: ConfigIn = Body(...), user: UserContext = CurrentUser) -> dict:
     q = await _quem(user)
     return await svc.gravar_config(q, corpo.dias_inatividade, corpo.desativar_desligados)
+
+
+# ---------------------------------------------------------------- Views do ERP (13/11/2026)
+@router.get("/views-erp")
+async def views_erp_listar(atualizar: bool = Query(False), user: UserContext = CurrentUser) -> dict:
+    """Por banco: as views que leem servidor vinculado, as ja liberadas (tabela + job) e quem tem GRANT em cada uma.
+    Fica 10 min em memoria; `atualizar=1` (botao Atualizar) le de novo."""
+    return await views_erp.listar(atualizar)
+
+
+@router.get("/views-erp/{banco}/{esquema}/{view}/estado")
+async def views_erp_estado(banco: str, esquema: str, view: str, user: UserContext = CurrentUser) -> dict:
+    """Estado de UMA view (leve): liberada / liberando / incompleta / nao_liberada. A gaveta pergunta
+    enquanto a liberacao ou a recarga roda em segundo plano (16/11/2026)."""
+    return await views_erp.estado(banco, esquema, view)
+
+
+@router.put("/views-erp/{banco}/{esquema}/{view}/acessos")
+async def views_erp_acessos(banco: str, esquema: str, view: str, corpo: ViewAcessosIn = Body(...),
+                            user: UserContext = CurrentUser) -> dict:
+    q = await _quem(user)
+    return await views_erp.salvar_acessos(q, banco, esquema, view, corpo.logins, corpo.pedido_por, corpo.motivo)
+
+
+@router.post("/views-erp/{banco}/{esquema}/{view}/recarregar")
+async def views_erp_recarregar(banco: str, esquema: str, view: str, user: UserContext = CurrentUser) -> dict:
+    q = await _quem(user)
+    return await views_erp.recarregar(q, banco, esquema, view)
+
+
+@router.post("/views-erp/{banco}/{esquema}/{view}/desfazer")
+async def views_erp_desfazer(banco: str, esquema: str, view: str, corpo: ViewDesfazerIn = Body(...),
+                             user: UserContext = CurrentUser) -> dict:
+    q = await _quem(user)
+    return await views_erp.desfazer(q, banco, esquema, view, corpo.motivo)

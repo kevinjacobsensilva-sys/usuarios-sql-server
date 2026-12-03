@@ -76,6 +76,10 @@ IF COL_LENGTH('dbo.acesso_sql_cadastro', 'generico') IS NULL
     ALTER TABLE dbo.acesso_sql_cadastro ADD generico bit NOT NULL CONSTRAINT DF_asc_generico DEFAULT 0;
 IF COL_LENGTH('dbo.acesso_sql_cadastro', 'finalidade') IS NULL
     ALTER TABLE dbo.acesso_sql_cadastro ADD finalidade nvarchar(200) NULL;
+/* Desativado NAS ferias (07/11/2026): quando as ferias acabam, a tela avisa para ativar. A API
+   tambem cria a coluna sozinha; fica aqui para o setup de um servidor novo. */
+IF COL_LENGTH('dbo.acesso_sql_cadastro', 'desativado_ferias_em') IS NULL
+    ALTER TABLE dbo.acesso_sql_cadastro ADD desativado_ferias_em datetime2(0) NULL;
 IF OBJECT_ID('dbo.acesso_sql_login_acesso') IS NULL
 CREATE TABLE dbo.acesso_sql_login_acesso (
     login_name      sysname        NOT NULL PRIMARY KEY,

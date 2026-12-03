@@ -22,6 +22,7 @@
 // ação grava e a tela recarrega a visão — o SQL Server é a fonte, não um estado local.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { IconClose, IconExcel, IconInfo, IconRefresh, IconSearch, IconUser } from "@/components/icons";
+import { reportDataUpdate } from "@/lib/pageStatus";
 import "./usuarios-sql.css";
 
 // ---------------------------------------------------------------------------
@@ -37,7 +38,7 @@ type SituacaoRm = "ativo" | "desligado" | "nao_encontrado" | null;
 type Pessoa = {
   nome: string | null; email: string | null; chapa: string | null; setor: string | null;
   /** Situação da chapa na cópia do RM (BancoRH): só quem tem chapa. */
-  rm_situacao?: SituacaoRm; rm_demissao?: string | null;
+  rm_situacao?: SituacaoRm; rm_demissao?: string | null; rm_ferias_de?: string | null; rm_ferias_ate?: string | null;
   /** Ficha demitida no RM, mas o login fica (ex.: virou PJ): o job não desativa. */
   excecao_desligado?: boolean;
   /** Login genérico (não é uma pessoa): finalidade e quem responde por ele. */
@@ -51,6 +52,8 @@ type LoginApi = {
   sysadmin: boolean;
   roles_servidor: string[];
   protegido: boolean;
+  /** "ativo" = de férias com login aberto; "bloqueado" = de férias e desativado; "voltou" = desativado nas férias, que acabaram. */
+  ferias: "ativo" | "bloqueado" | "voltou" | null;
   criado_em: string | null;
   senha_em: string | null;
   must_change: boolean;
@@ -96,8 +99,33 @@ type Visao = {
   pode_editar: boolean;
 };
 type PessoaRm = { chapa: string; nome: string; setor: string | null; codsecao: string | null };
+/** Views de servidores vinculados (13/11/2026; nasceu só para o ERP): views que leem ERP, SRV_RM, SRV_EGA... e as liberadas (tabela + job de hora em hora). */
+type ViewErp = {
+  banco: string; esquema: string; nome: string;
+  servidores: string[];
+  /** 16/11/2026: não tem o servidor vinculado na definição, mas lê uma view que tem (`via`). */
+  indireta?: boolean;
+  via?: string[];
+  /** Ja le a tabela TB_xxx (convertida): quem tem GRANT ou leitura no banco consulta sem acesso ao servidor vinculado. */
+  liberada: boolean;
+  /** No cache, mas a view ainda lê o servidor: a liberação parou no meio (16/11/2026). Salvar de novo conclui. */
+  incompleta?: boolean;
+  /** Conversão ou recarga rodando agora no servidor, em segundo plano. */
+  liberando?: boolean;
+  /** 16/11/2026: "usuario" = ao vivo (existe a view NOME_USUARIO ao lado, sem tabela); "tabela" = o modelo antigo. */
+  modo?: "usuario" | "tabela" | null;
+  /** Nome da view que o usuário consulta no modo ao vivo. */
+  view_usuario?: string | null;
+  tabela: string | null;
+  ultima_carga: string | null; linhas: number | null; segundos: number | null; erro: string | null;
+  liberada_por: string | null; pedido_por: string | null; motivo: string | null; liberada_em: string | null;
+  /** Logins com GRANT SELECT explicito nesta view. */
+  concedidos: string[];
+};
+type BancoViews = { banco: string; views: ViewErp[]; total: number; liberadas: number; concedidos: number };
+type ViewsErpApi = { ok: boolean; setup_ok: boolean; bancos: BancoViews[] };
 
-type Recorte = "todos" | "ativos" | "sem_acesso" | "desligados" | "desativados" | "servico";
+type Recorte = "todos" | "ativos" | "sem_acesso" | "desligados" | "ferias" | "voltaram" | "desativados" | "servico";
 type Ordem = { chave: keyof LoginApi | "pessoa"; desc: boolean };
 /** O que a gaveta mostra: o login escolhido, o formulário de novo usuário, ou quem está num banco / servidor vinculado. */
 type Aberto =
@@ -105,13 +133,16 @@ type Aberto =
   | { tipo: "novo" }
   | { tipo: "banco"; banco: string }
   | { tipo: "servidor"; nome: string }
+  | { tipo: "vbanco"; banco: string }
+  | { tipo: "view"; banco: string; esquema: string; nome: string }
   | null;
 /** O ângulo da tabela principal (Kevin, 04/11/2026: "a visão por bancos e servidores vinculados, quem são os usuários neles"). */
-type VisaoTipo = "logins" | "bancos" | "servidores";
+type VisaoTipo = "logins" | "bancos" | "servidores" | "views";
 const VISOES: { id: VisaoTipo; rotulo: string }[] = [
   { id: "logins", rotulo: "Logins" },
   { id: "bancos", rotulo: "Bancos" },
   { id: "servidores", rotulo: "Servidores vinculados" },
+  { id: "views", rotulo: "Views de servidores vinculados" },
 ];
 
 // Duração do deslize de saída da gaveta: a mesma do `usql-gav-sai` no CSS.
@@ -142,6 +173,8 @@ const RECORTES: { id: Recorte; rotulo: string; dica: string }[] = [
   { id: "ativos", rotulo: "Ativos", dica: "Entraram nos últimos 30 dias" },
   { id: "sem_acesso", rotulo: "Sem acesso +90 d", dica: "Mais de 90 dias sem entrar, ou sem registro" },
   { id: "desligados", rotulo: "Desligados no RM", dica: "Pessoa vinculada com a ficha demitida no RM" },
+  { id: "ferias", rotulo: "Férias", dica: "Pessoa vinculada de férias no RM" },
+  { id: "voltaram", rotulo: "Voltaram de férias", dica: "Desativados nas férias, que já acabaram: falta ativar" },
   { id: "desativados", rotulo: "Desativados", dica: "Login desabilitado no servidor" },
   { id: "servico", rotulo: "Serviço e Windows", dica: "Contas de serviço, sysadmin e logins do Windows (só leitura)" },
 ];
@@ -159,8 +192,30 @@ const ACAO_ROTULO: Record<string, string> = {
   expiracao_off: "Senha trocada: expiração desligada",
   desativar_inatividade: "Desativado por inatividade",
   desativar_desligado: "Desativado: desligado no RM",
+  view_erp: "View de servidor vinculado",
   erro: "Erro",
 };
+
+// Ação em lote de cada recorte (Kevin, 07/11/2026): férias só desativa, exclusão só para
+// desligado. A API confere a mesma regra (recusa_lote); aqui é para nem oferecer a marcação.
+type AcaoLote = "desativar" | "ativar" | "excluir";
+type ResultadoLote = { acao: AcaoLote; feitos: string[]; falhas: { login: string; nome: string; erro: string }[] };
+const LOTE: Partial<Record<Recorte, AcaoLote[]>> = { desligados: ["desativar", "excluir"], ferias: ["desativar"], voltaram: ["ativar"] };
+const LOTE_ACAO: Record<AcaoLote, { rotulo: string; andamento: string; feito: string; aviso: string; perigo: boolean }> = {
+  desativar: { rotulo: "Desativar", andamento: "Desativando…", feito: "desativado(s)", aviso: "O login não conecta mais e as sessões abertas caem; os acessos ficam guardados. Quem está de férias gera aviso na volta.", perigo: true },
+  ativar: { rotulo: "Ativar", andamento: "Ativando…", feito: "ativado(s)", aviso: "Devolve o acesso ao SQL Server.", perigo: false },
+  excluir: { rotulo: "Excluir", andamento: "Excluindo…", feito: "excluído(s)", aviso: "Exclui o login e os usuários dele nos bancos. Não tem volta.", perigo: true },
+};
+/** O botão diz a ação, quantos e onde (Kevin, 07/11/2026). */
+const qtdLogins = (n: number) => `${n.toLocaleString("pt-BR")} ${n === 1 ? "login" : "logins"}`;
+const ondeLote = (acao: AcaoLote) => (acao === "excluir" ? "do SQL Server" : "no SQL Server");
+function elegivel(acao: AcaoLote, x: LoginApi): boolean {
+  if (x.protegido) return false;
+  const desligado = x.pessoa?.rm_situacao === "desligado" && !x.pessoa.excecao_desligado;
+  if (acao === "excluir") return desligado;
+  if (acao === "desativar") return !x.desativado && (desligado || x.ferias === "ativo");
+  return x.ferias === "voltou";
+}
 
 const fmtInt = (v: number) => v.toLocaleString("pt-BR");
 const semAcento = (s: string) => s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
@@ -314,7 +369,7 @@ function GradeBancos({
   );
 }
 
-/** Checkbox por servidor vinculado controlado; a família ERP aparece como aberta. */
+/** Checkbox por servidor vinculado controlado; QAS/QAS TESTE aparecem como abertos. */
 function ListaLinked({
   servidores, permitidos, onChange,
 }: {
@@ -505,6 +560,50 @@ export default function UsuariosSql() {
   const [mostrarEventos, setMostrarEventos] = useState(false);
   const [exportando, setExportando] = useState(false);
   const [erroExcel, setErroExcel] = useState<string | null>(null);
+  const [marcados, setMarcados] = useState<Set<string>>(new Set());
+  const [confirmando, setConfirmando] = useState<AcaoLote | null>(null);
+  const [rodandoLote, setRodandoLote] = useState(false);
+  const [resultado, setResultado] = useState<ResultadoLote | null>(null);
+  const [erroLote, setErroLote] = useState<string | null>(null);
+  const [viewsErp, setViewsErp] = useState<ViewsErpApi | null>(null);
+  const [carregandoViews, setCarregandoViews] = useState(false);
+  const [erroViews, setErroViews] = useState<string | null>(null);
+
+  // Views do ERP: varre os bancos do servidor, so quando a aba abre (e no Atualizar).
+  const carregarViews = useCallback(async (atualizar = false) => {
+    setCarregandoViews(true);
+    setErroViews(null);
+    try {
+      setViewsErp(await api<ViewsErpApi>(atualizar ? "/views-erp?atualizar=1" : "/views-erp"));
+    } catch (e) {
+      setErroViews(e instanceof Error ? e.message : "Falhou");
+    } finally {
+      setCarregandoViews(false);
+    }
+  }, []);
+  // Uma tentativa por abertura da aba: se falhar, mostra o erro e espera o Atualizar
+  // (sem isso o erro rearmava a carga em laco e a tela piscava -- localhost, 13/11/2026).
+  const viewsTentou = useRef(false);
+  useEffect(() => {
+    if (visaoTipo !== "views") { viewsTentou.current = false; return; }
+    if (viewsTentou.current || viewsErp) return;
+    viewsTentou.current = true;
+    void carregarViews();
+  }, [visaoTipo, viewsErp, carregarViews]);
+
+  // A marcação vale para o recorte: trocar de recorte troca as ações, então recomeça.
+  useEffect(() => {
+    setMarcados(new Set());
+    setConfirmando(null);
+    setResultado(null);
+    setErroLote(null);
+  }, [recorte]);
+
+  // O sino chega com ?login=<nome>: abre a gaveta direto.
+  useEffect(() => {
+    const l = new URLSearchParams(window.location.search).get("login");
+    if (l) setAberto({ tipo: "detalhe", login: l });
+  }, []);
 
   // ---- Excel: a planilha do controle (Logins, Bancos, Servidores vinculados, Histórico)
   async function exportar() {
@@ -536,7 +635,9 @@ export default function UsuariosSql() {
     setCarregando(true);
     setErro(null);
     try {
-      setDados(await api<Visao>("/visao"));
+      const d = await api<Visao>("/visao");
+      setDados(d);
+      reportDataUpdate(d.gerado_em);
     } catch (e) {
       setErro(e instanceof Error ? e.message : "Não consegui ler o servidor");
     } finally {
@@ -557,6 +658,8 @@ export default function UsuariosSql() {
       if (recorte === "ativos") return x.faixa === "ate30" && !x.desativado;
       if (recorte === "sem_acesso") return !x.desativado && (x.faixa === "91a120" || x.faixa === "mais120" || x.faixa === "nunca");
       if (recorte === "desligados") return x.pessoa?.rm_situacao === "desligado";
+      if (recorte === "ferias") return x.ferias === "ativo" || x.ferias === "bloqueado";
+      if (recorte === "voltaram") return x.ferias === "voltou";
       if (recorte === "desativados") return x.desativado;
       return true;
     });
@@ -600,6 +703,9 @@ export default function UsuariosSql() {
       desativados: pessoas.filter((x) => x.desativado).length,
       desligados: pessoas.filter((x) => !x.desativado && x.pessoa?.rm_situacao === "desligado" && !x.pessoa.excecao_desligado).length,
       trocaPendente: pessoas.filter((x) => !x.desativado && x.must_change).length,
+      feriasAtivos: pessoas.filter((x) => x.ferias === "ativo").length,
+      feriasBloqueados: pessoas.filter((x) => x.ferias === "bloqueado").length,
+      voltaram: pessoas.filter((x) => x.ferias === "voltou").length,
       servico: (dados?.logins ?? []).filter((x) => x.protegido).length,
     };
   }, [dados]);
@@ -610,6 +716,41 @@ export default function UsuariosSql() {
   );
   const lsControlados = useMemo(() => (dados?.linked_servers ?? []).filter((l) => l.controlado).length, [dados]);
   const fecharGaveta = useCallback(() => setAberto(null), []);
+
+  // ---- ação em lote ---------------------------------------------------------
+  const acoesLote = dados?.pode_editar ? LOTE[recorte] ?? [] : [];
+  const podeMarcar = (x: LoginApi) => acoesLote.some((a) => elegivel(a, x));
+  const visiveisElegiveis = linhas.filter(podeMarcar);
+  // Lido da lista atual: quem deixou de ser elegível depois de recarregar sai da conta sozinho.
+  const marcadosLogins = (dados?.logins ?? []).filter((x) => marcados.has(x.login));
+  const alvosDe = (a: AcaoLote) => marcadosLogins.filter((x) => elegivel(a, x));
+  const todosVisiveis = visiveisElegiveis.length > 0 && visiveisElegiveis.every((x) => marcados.has(x.login));
+  const algumVisivel = visiveisElegiveis.some((x) => marcados.has(x.login));
+
+  function alternarTodos() {
+    setMarcados((s) => {
+      const n = new Set(s);
+      for (const x of visiveisElegiveis) { if (todosVisiveis) n.delete(x.login); else n.add(x.login); }
+      return n;
+    });
+  }
+  async function executarLote(acao: AcaoLote) {
+    setRodandoLote(true);
+    setErroLote(null);
+    setResultado(null);
+    try {
+      const r = await api<ResultadoLote>("/lote", { method: "POST", body: JSON.stringify({ acao, logins: alvosDe(acao).map((x) => x.login) }) });
+      setResultado(r);
+      // Quem falhou continua marcado, para tentar de novo.
+      setMarcados(new Set(r.falhas.map((f) => f.login)));
+      setConfirmando(null);
+      await carregar();
+    } catch (e) {
+      setErroLote(e instanceof Error ? e.message : "Falhou");
+    } finally {
+      setRodandoLote(false);
+    }
+  }
 
   // ---- visão por banco: quem tem usuário em cada banco, por papel ---------------
   type LinhaBanco = { banco: string; total: number; leitura: number; escrita: number; dono: number; outro: number; desativados: number; logins: { x: LoginApi; papel: Papel }[] };
@@ -652,6 +793,28 @@ export default function UsuariosSql() {
   const bancoAberto = aberto?.tipo === "banco" ? porBanco.find((l) => l.banco === aberto.banco) ?? null : null;
   const servidorAberto = aberto?.tipo === "servidor" ? porServidor.find((l) => l.ls.nome === aberto.nome) ?? null : null;
 
+  // ---- Views do ERP: bancos (busca por banco ou nome de view) ------------------------
+  const bancosViews = useMemo<BancoViews[]>(() => {
+    if (!viewsErp) return [];
+    const q = semAcento(busca.trim());
+    if (!q) return viewsErp.bancos;
+    return viewsErp.bancos.filter((b) => semAcento(b.banco).includes(q) || b.views.some((v) => semAcento(v.nome).includes(q)));
+  }, [viewsErp, busca]);
+  // Busca de view em todos os bancos (Kevin, 16/11/2026): achar a view sem saber o banco.
+  const [buscaView, setBuscaView] = useState("");
+  const viewsAchadas = useMemo<ViewErp[]>(() => {
+    const q = semAcento(buscaView.trim());
+    if (!viewsErp || !q) return [];
+    return viewsErp.bancos
+      .flatMap((b) => b.views)
+      .filter((v) => semAcento(`${v.banco}.${v.esquema}.${v.nome}`).includes(q))
+      .sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR") || a.banco.localeCompare(b.banco, "pt-BR"));
+  }, [viewsErp, buscaView]);
+  const vbancoAberto = aberto?.tipo === "vbanco" ? viewsErp?.bancos.find((b) => b.banco === aberto.banco) ?? null : null;
+  const viewAberta = aberto?.tipo === "view"
+    ? viewsErp?.bancos.find((b) => b.banco === aberto.banco)?.views.find((v) => v.esquema === aberto.esquema && v.nome === aberto.nome) ?? null
+    : null;
+
   function escolher(login: string) {
     setAberto({ tipo: "detalhe", login });
   }
@@ -669,7 +832,7 @@ export default function UsuariosSql() {
         </div>
         {visaoTipo === "logins" && (
           <div className="seg" role="group" aria-label="Recorte de logins">
-            {RECORTES.map((r) => (
+            {RECORTES.filter((r) => r.id !== "voltaram" || kpis.voltaram > 0 || recorte === "voltaram").map((r) => (
               <button key={r.id} type="button" aria-pressed={recorte === r.id} onClick={() => setRecorte(r.id)} title={r.dica}>
                 {r.rotulo}
               </button>
@@ -697,7 +860,7 @@ export default function UsuariosSql() {
             <b>{dados.servidor}</b> · atualizado {fmtDataHora(dados.gerado_em)}
           </span>
         )}
-        <button type="button" className="btn" onClick={() => void carregar()} disabled={carregando} title="Reler o servidor">
+        <button type="button" className="btn" onClick={() => { void carregar(); if (visaoTipo === "views") void carregarViews(true); }} disabled={carregando} title="Reler o servidor">
           <IconRefresh size={15} />
           Atualizar
         </button>
@@ -706,7 +869,7 @@ export default function UsuariosSql() {
           className="btn btn-excel"
           onClick={() => void exportar()}
           disabled={exportando || carregando || !dados}
-          title="Baixa a planilha com 4 abas: Logins, Bancos, Servidores vinculados e Histórico"
+          title="Baixa a planilha com 5 abas: Logins, Bancos, Servidores vinculados, Views liberadas e Histórico"
         >
           <IconExcel size={16} />
           {exportando ? "Gerando planilha…" : "Exportar Excel"}
@@ -764,11 +927,26 @@ export default function UsuariosSql() {
         <p className="erro destaque" role="alert">
           <span>
             <b>{fmtInt(kpis.desligados)}</b> {kpis.desligados === 1 ? "pessoa desligada no RM ainda tem" : "pessoas desligadas no RM ainda têm"} login ativo.
-            {dados.config.desativar_desligados ? " O job de 15 min vai desativar." : " Decida na gaveta de cada um: desativar, excluir ou marcar a exceção."}
+            {dados.config.desativar_desligados ? " O job de 15 min vai desativar." : " Em Ver quem, marque para desativar ou excluir de uma vez; quem deve continuar leva a exceção na gaveta."}
           </span>
           <button type="button" className="btn btn-perigo-suave" onClick={() => { setRecorte("desligados"); setBusca(""); }}>
             Ver quem
           </button>
+        </p>
+      )}
+      {dados && (kpis.feriasAtivos > 0 || kpis.feriasBloqueados > 0) && (
+        <p className={kpis.feriasAtivos > 0 ? "erro destaque" : "aviso destaque"} role={kpis.feriasAtivos > 0 ? "alert" : "status"}>
+          <span>
+            <b>{fmtInt(kpis.feriasAtivos)}</b> {kpis.feriasAtivos === 1 ? "pessoa de férias com" : "pessoas de férias com"} login ativo
+            {kpis.feriasBloqueados > 0 && <> e <b>{fmtInt(kpis.feriasBloqueados)}</b> {kpis.feriasBloqueados === 1 ? "desativada" : "desativadas"}</>}.
+          </span>
+          <button type="button" className="btn" onClick={() => { setVisaoTipo("logins"); setRecorte("ferias"); setBusca(""); }}>Ver quem</button>
+        </p>
+      )}
+      {dados && kpis.voltaram > 0 && (
+        <p className="erro destaque" role="alert">
+          <span><b>{fmtInt(kpis.voltaram)}</b> {kpis.voltaram === 1 ? "pessoa voltou de férias e segue desativada" : "pessoas voltaram de férias e seguem desativadas"}.</span>
+          <button type="button" className="btn btn-perigo-suave" onClick={() => { setVisaoTipo("logins"); setRecorte("voltaram"); setBusca(""); }}>Ver quem</button>
         </p>
       )}
 
@@ -912,6 +1090,111 @@ export default function UsuariosSql() {
             </div>
           )}
 
+          {visaoTipo === "views" && (
+            <div className="grade">
+              <section className="quadro c12" aria-labelledby="usql-views">
+                <div className="quadro-topo">
+                  <div>
+                    <h2 id="usql-views">Views de servidores vinculados</h2>
+                    <p>
+                      Views que leem um servidor vinculado por dentro (ERP, SRV_RM, SRV_EGA…). Quem não tem acesso àquele servidor toma erro nelas; liberar uma view
+                      para um login cria ao lado uma view com o final <code>_USUARIO</code>, que ele consulta ao vivo sem acesso ao servidor · clique no banco
+                    </p>
+                  </div>
+                </div>
+                <div className="quadro-corpo">
+                  {erroViews && <p className="erro" role="alert">{erroViews}</p>}
+                  {carregandoViews && !viewsErp && <div className="esqueleto" aria-hidden="true" />}
+                  {viewsErp && !viewsErp.setup_ok && (
+                    <p className="aviso">
+                      <IconInfo size={15} className="mt-[1px] shrink-0" />
+                      <span>
+                        Falta o setup das views no servidor: rode <code>Auditoria Acessos SQL/19_views_erp_em_tabela_generico_2026-11-13.sql</code> e depois o <code>20_views_servidores_vinculados_2026-11-13.sql</code>, como <code>sa</code>.
+                        Até lá a lista aparece, mas não dá para liberar.
+                      </span>
+                    </p>
+                  )}
+                  {viewsErp && (
+                    <div className="acoes">
+                      <label className="busca">
+                        <IconSearch size={14} />
+                        <input type="search" value={buscaView} onChange={(e) => setBuscaView(e.target.value)}
+                          placeholder="Buscar view (ex.: V_FATURAMENTO ou ZERP.V_FATURAMENTO)" aria-label="Buscar view em todos os bancos" />
+                        {buscaView && (
+                          <button type="button" className="limpar" onClick={() => setBuscaView("")} aria-label="Limpar busca de view">
+                            <IconClose size={13} />
+                          </button>
+                        )}
+                      </label>
+                      {buscaView.trim() && <span className="meta">{fmtInt(viewsAchadas.length)} view{viewsAchadas.length === 1 ? "" : "s"}</span>}
+                    </div>
+                  )}
+                  {viewsErp && buscaView.trim() && (
+                    <div className="rolagem">
+                      <table className="tab">
+                        <thead>
+                          <tr>
+                            <th scope="col">View</th>
+                            <th scope="col">Banco</th>
+                            <th scope="col">Situação</th>
+                            <th scope="col" className="num">Liberados</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {viewsAchadas.length === 0 && (
+                            <tr><td className="vazio" colSpan={4}>Nenhuma view com esse nome lê servidor vinculado direto (as que leem por outra view não aparecem).</td></tr>
+                          )}
+                          {viewsAchadas.map((v) => (
+                            <tr key={`${v.banco}.${v.esquema}.${v.nome}`} className="clic" tabIndex={0}
+                              onClick={() => setAberto({ tipo: "view", banco: v.banco, esquema: v.esquema, nome: v.nome })}
+                              onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setAberto({ tipo: "view", banco: v.banco, esquema: v.esquema, nome: v.nome }); } }}
+                              title="Escolher quem acessa esta view">
+                              <td className="nome"><b>{v.nome}</b><span>{v.esquema} · {v.servidores.join(", ") || "servidor vinculado"}</span></td>
+                              <td>{v.banco}</td>
+                              <td><PillView v={v} /></td>
+                              <td className={`num ${v.concedidos.length === 0 ? "zero" : ""}`}>{fmtInt(v.concedidos.length)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                  {viewsErp && !buscaView.trim() && (
+                    <div className="rolagem">
+                      <table className="tab">
+                        <thead>
+                          <tr>
+                            <th scope="col">Banco</th>
+                            <th scope="col" className="num">Views com servidor vinculado</th>
+                            <th scope="col" className="num">Liberadas</th>
+                            <th scope="col" className="num">Acessos individuais</th>
+                            <th scope="col">Views</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {bancosViews.length === 0 && <tr><td className="vazio" colSpan={5}>Nada aqui com essa busca.</td></tr>}
+                          {bancosViews.map((b) => (
+                            <tr key={b.banco} className="clic" tabIndex={0} aria-selected={aberto?.tipo === "vbanco" && aberto.banco === b.banco}
+                              onClick={() => setAberto({ tipo: "vbanco", banco: b.banco })}
+                              onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setAberto({ tipo: "vbanco", banco: b.banco }); } }}>
+                              <td className="nome"><b>{b.banco}</b></td>
+                              <td className="num">{fmtInt(b.total)}</td>
+                              <td className={`num ${b.liberadas === 0 ? "zero" : ""}`}>{fmtInt(b.liberadas)}</td>
+                              <td className={`num ${b.concedidos === 0 ? "zero" : ""}`}>{fmtInt(b.concedidos)}</td>
+                              <td className="quem" title={b.views.map((v) => v.nome).join(", ")}>
+                                {b.views.slice(0, 5).map((v) => v.nome).join(", ")}{b.views.length > 5 ? ` +${b.views.length - 5}` : ""}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </section>
+            </div>
+          )}
+
           <div className="grade" hidden={visaoTipo !== "logins"}>
             <section className="quadro c12" aria-labelledby="usql-lista">
               <div className="quadro-topo">
@@ -920,11 +1203,63 @@ export default function UsuariosSql() {
                   <p>{fmtInt(linhas.length)} de {fmtInt(dados.logins.length)} · clique numa linha para ver e editar</p>
                 </div>
               </div>
+              {(erroLote || resultado) && (
+                <div className="lote-res">
+                  {erroLote && <p className="erro" role="alert">{erroLote}</p>}
+                  {resultado && resultado.feitos.length > 0 && <p className="ok-msg" role="status">{fmtInt(resultado.feitos.length)} {LOTE_ACAO[resultado.acao].feito}.</p>}
+                  {resultado && resultado.falhas.length > 0 && (
+                    <div className="erro" role="alert">
+                      <b>{fmtInt(resultado.falhas.length)} não {resultado.falhas.length === 1 ? "foi" : "foram"}:</b>
+                      <ul>{resultado.falhas.map((f) => <li key={f.login}>{f.nome}: {f.erro}</li>)}</ul>
+                    </div>
+                  )}
+                </div>
+              )}
+              {acoesLote.length > 0 && visiveisElegiveis.length > 0 && (
+                <div className="lote" role="group" aria-label="Ação nos marcados">
+                  {confirmando === null ? (
+                    <>
+                      <span className="meta"><b>{fmtInt(marcadosLogins.length)}</b> de {qtdLogins(visiveisElegiveis.length)} {marcadosLogins.length === 1 ? "marcado" : "marcados"}</span>
+                      <div className="acoes">
+                        {acoesLote.map((a) => {
+                          // Só aparece o que vale para quem está marcado (Kevin, 07/11).
+                          const n = alvosDe(a).length;
+                          if (n === 0) return null;
+                          return (
+                            <button key={a} type="button" className={LOTE_ACAO[a].perigo ? "btn btn-perigo" : "btn btn-primario"} disabled={rodandoLote} onClick={() => setConfirmando(a)}>
+                              {`${LOTE_ACAO[a].rotulo} ${qtdLogins(n)} ${ondeLote(a)}…`}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="lote-conf">
+                        <b>{LOTE_ACAO[confirmando].rotulo} {qtdLogins(alvosDe(confirmando).length)} {ondeLote(confirmando)}?</b> <span className="meta">{LOTE_ACAO[confirmando].aviso}</span>
+                        <ul className="lote-nomes">{alvosDe(confirmando).map((x) => <li key={x.login} title={x.pessoa?.nome ?? x.login}>{x.login}{x.pessoa?.nome ? ` (${x.pessoa.nome})` : ""}</li>)}</ul>
+                      </div>
+                      <div className="acoes">
+                        <button type="button" className={LOTE_ACAO[confirmando].perigo ? "btn btn-perigo" : "btn btn-primario"} disabled={rodandoLote || alvosDe(confirmando).length === 0} onClick={() => void executarLote(confirmando)}>
+                          {rodandoLote ? LOTE_ACAO[confirmando].andamento : `Confirmar: ${LOTE_ACAO[confirmando].rotulo.toLowerCase()} ${qtdLogins(alvosDe(confirmando).length)}`}
+                        </button>
+                        <button type="button" className="btn" disabled={rodandoLote} onClick={() => setConfirmando(null)}>Cancelar</button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
               <div className="quadro-corpo">
                 <div className="rolagem">
                   <table className="tab">
                     <thead>
                       <tr>
+                        {acoesLote.length > 0 && (
+                          <th scope="col" className="marca">
+                            <input type="checkbox" aria-label="Marcar todos os possíveis desta lista" title="Marcar todos os possíveis desta lista" disabled={visiveisElegiveis.length === 0 || rodandoLote}
+                              checked={todosVisiveis} ref={(el) => { if (el) el.indeterminate = algumVisivel && !todosVisiveis; }} onChange={alternarTodos} />
+                          </th>
+                        )}
                         <Th rotulo="Login" chave="login" ordem={ordem} setOrdem={setOrdem} />
                         <Th rotulo="Pessoa · setor" chave="pessoa" ordem={ordem} setOrdem={setOrdem} />
                         <Th rotulo="Bancos" chave="bancos" ordem={ordem} setOrdem={setOrdem} num titulo="Bancos em que tem usuário" />
@@ -936,7 +1271,7 @@ export default function UsuariosSql() {
                     </thead>
                     <tbody>
                       {linhas.length === 0 && (
-                        <tr><td className="vazio" colSpan={7}>Nada aqui com esse recorte.</td></tr>
+                        <tr><td className="vazio" colSpan={acoesLote.length > 0 ? 8 : 7}>Nada aqui com esse recorte.</td></tr>
                       )}
                       {linhas.map((x) => (
                         <tr
@@ -947,6 +1282,15 @@ export default function UsuariosSql() {
                           onClick={() => escolher(x.login)}
                           onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); escolher(x.login); } }}
                         >
+                          {acoesLote.length > 0 && (
+                            // O clique e o teclado aqui não podem abrir a gaveta da linha.
+                            <td className="marca" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
+                              {podeMarcar(x) && (
+                                <input type="checkbox" aria-label={`Marcar ${x.login}`} disabled={rodandoLote} checked={marcados.has(x.login)}
+                                  onChange={(e) => setMarcados((s) => { const n = new Set(s); if (e.target.checked) n.add(x.login); else n.delete(x.login); return n; })} />
+                              )}
+                            </td>
+                          )}
                           <td className="nome">
                             <b>{x.login}</b>
                             <span>{x.tipo === "sql" ? (x.sysadmin ? "sysadmin" : x.roles_servidor.join(", ") || "login SQL") : x.tipo === "windows" ? "login do Windows" : x.tipo}</span>
@@ -961,6 +1305,12 @@ export default function UsuariosSql() {
                                   desligado{x.pessoa.rm_demissao ? ` ${fmtData(x.pessoa.rm_demissao)}` : ""}{x.pessoa.excecao_desligado ? " · exceção" : ""}
                                 </span>
                               )}
+                              {(x.ferias === "ativo" || x.ferias === "bloqueado") && (
+                                <span className={`pill ml ${x.ferias === "ativo" ? "alerta" : ""}`} title={x.pessoa?.rm_ferias_ate ? `De férias até ${fmtData(x.pessoa.rm_ferias_ate)}` : "De férias no RM"}>
+                                  férias{x.pessoa?.rm_ferias_ate ? ` até ${fmtData(x.pessoa.rm_ferias_ate)}` : ""}
+                                </span>
+                              )}
+                              {x.ferias === "voltou" && <span className="pill ml alerta" title="Desativado nas férias, que já acabaram: falta ativar">voltou de férias</span>}
                               {x.pessoa?.rm_situacao === "nao_encontrado" && (
                                 <span className="pill ml" title="A chapa vinculada não existe na cópia do RM">chapa não achada</span>
                               )}
@@ -1051,6 +1401,37 @@ export default function UsuariosSql() {
                 itens={servidorAberto.permitidos.map((x) => ({ x, info: "liberado" }))}
                 vazio="Ninguém liberado neste servidor."
                 onAbrir={(login) => setAberto({ tipo: "detalhe", login })}
+              />
+            </Gaveta>
+          )}
+          {vbancoAberto && (
+            <Gaveta
+              key={`vbanco-${vbancoAberto.banco}`}
+              titulo={vbancoAberto.banco}
+              subtitulo={`${fmtInt(vbancoAberto.total)} views leem servidor vinculado · ${fmtInt(vbancoAberto.liberadas)} liberadas · clique na view para escolher quem acessa`}
+              onFechar={fecharGaveta}
+            >
+              <ListaDeViews
+                views={vbancoAberto.views}
+                buscaInicial={busca}
+                onAbrir={(v) => setAberto({ tipo: "view", banco: v.banco, esquema: v.esquema, nome: v.nome })}
+              />
+            </Gaveta>
+          )}
+          {viewAberta && (
+            <Gaveta
+              key={`view-${viewAberta.banco}-${viewAberta.esquema}-${viewAberta.nome}`}
+              titulo={viewAberta.nome}
+              subtitulo={`${viewAberta.banco}.${viewAberta.esquema} · lê ${viewAberta.servidores.join(", ") || "servidor vinculado"}`}
+              extra={viewAberta.liberada ? <span className="pill ok gav-pill">liberada</span> : <span className="pill off gav-pill">lê o servidor direto</span>}
+              onFechar={fecharGaveta}
+            >
+              <DetalheView
+                v={viewAberta}
+                dados={dados}
+                setupOk={!!viewsErp?.setup_ok}
+                onVoltar={() => setAberto({ tipo: "vbanco", banco: viewAberta.banco })}
+                onMudou={async () => { await Promise.all([carregarViews(true), carregar()]); }}
               />
             </Gaveta>
           )}
@@ -1257,6 +1638,18 @@ function Detalhe({
           <span>Ficha desligada no RM{x.pessoa.rm_demissao ? ` em ${fmtData(x.pessoa.rm_demissao)}` : ""}, com exceção marcada: o login fica e o job não desativa.</span>
         </p>
       )}
+      {x.ferias === "ativo" && (
+        <p className="erro" role="alert">De férias{x.pessoa?.rm_ferias_ate ? ` até ${fmtData(x.pessoa.rm_ferias_ate)}` : ""}, com o login ativo. Desative abaixo; o sino avisa quando voltar.</p>
+      )}
+      {x.ferias === "bloqueado" && (
+        <p className="aviso">
+          <IconInfo size={15} className="mt-[1px] shrink-0" />
+          <span>De férias{x.pessoa?.rm_ferias_ate ? ` até ${fmtData(x.pessoa.rm_ferias_ate)}` : ""}, com o login desativado.</span>
+        </p>
+      )}
+      {x.ferias === "voltou" && (
+        <p className="erro" role="alert">Não está mais de férias no RM e o login segue desativado. Ative nas ações abaixo.</p>
+      )}
       {x.pessoa?.rm_situacao === "desligado" && x.desativado && (
         <p className="aviso">
           <IconInfo size={15} className="mt-[1px] shrink-0" />
@@ -1306,7 +1699,7 @@ function Detalhe({
         {!soLeitura && !pessoa.generico && (
           <label className="check" title="Para quem sai do quadro mas continua precisando do acesso, como quem vira PJ">
             <input type="checkbox" checked={!!pessoa.excecao_desligado} onChange={(e) => setPessoa({ ...pessoa, excecao_desligado: e.target.checked })} />
-            <span>Não desativar automaticamente se a ficha for desligada no RM (ex.: virou PJ)</span>
+            <span>Exceção: manter o login mesmo desligado ou de férias, sem aviso e sem desativação automática (ex.: virou PJ)</span>
           </label>
         )}
         {!soLeitura && (
@@ -1393,7 +1786,8 @@ function Detalhe({
               {ocupado === "reset" ? "…" : "Resetar senha"}
             </button>
             <span className="espaco" />
-            {confirmaExclusao ? (
+            {/* Quem está de férias só desativa (Kevin, 07/11); a API também recusa. */}
+            {x.ferias === "ativo" || x.ferias === "bloqueado" ? null : confirmaExclusao ? (
               <>
                 <span className="meta alerta">Excluir o login e os usuários dele nos bancos?</span>
                 <button type="button" className="btn btn-perigo" disabled={!!ocupado} onClick={() => void (async () => {
@@ -1589,6 +1983,307 @@ function ConfigInatividade({ valor, desabilitado, onSalvo }: { valor: number; de
       </button>
       {n === 0 && <span className="meta">desligado</span>}
       {erro && <span className="meta alerta">{erro}</span>}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Views do ERP (13/11/2026): a lista de um banco e a liberação de uma view por login
+// ---------------------------------------------------------------------------
+
+function PillView({ v }: { v: ViewErp }) {
+  if (v.liberando) return <span className="pill">carregando…</span>;
+  if (v.incompleta) return <span className="pill off" title="A liberação parou no meio: abra e salve de novo para concluir">incompleta</span>;
+  if (v.erro) return <span className="pill off">erro na carga</span>;
+  return v.liberada ? <span className="pill ok">liberada</span> : <span className="pill">lê direto</span>;
+}
+
+function ListaDeViews({ views, buscaInicial, onAbrir }: { views: ViewErp[]; buscaInicial?: string; onAbrir: (v: ViewErp) => void }) {
+  // Busca dentro do banco (Kevin, 13/11/2026): nome da view, esquema, servidor, situação ou login liberado.
+  const [q, setQ] = useState(buscaInicial ?? "");
+  const [so, setSo] = useState<"todas" | "liberadas" | "erp">("todas");
+  const lista = useMemo(() => {
+    const t = semAcento(q.trim());
+    return views.filter((v) => (so === "todas" || (so === "liberadas" ? v.liberada : !v.liberada))
+      && (!t || semAcento(`${v.nome} ${v.esquema} ${v.servidores.join(" ")} ${v.concedidos.join(" ")}`).includes(t)));
+  }, [views, q, so]);
+  return (
+    <div className="detalhe">
+      <div className="acoes">
+        <label className="busca">
+          <IconSearch size={14} />
+          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Buscar view ou login liberado" aria-label="Buscar view ou login liberado" autoFocus />
+          {q && (
+            <button type="button" className="limpar" onClick={() => setQ("")} aria-label="Limpar busca">
+              <IconClose size={13} />
+            </button>
+          )}
+        </label>
+        <div className="seg" role="group" aria-label="Situação">
+          {([["todas", "Todas"], ["liberadas", "Liberadas"], ["erp", "Lê direto"]] as const).map(([id, rot]) => (
+            <button key={id} type="button" aria-pressed={so === id} onClick={() => setSo(id)}>{rot}</button>
+          ))}
+        </div>
+        <span className="meta">{fmtInt(lista.length)} de {fmtInt(views.length)}</span>
+      </div>
+      <div className="rolagem">
+        <table className="tab">
+          <thead>
+            <tr>
+              <th scope="col">View</th>
+              <th scope="col">Situação</th>
+              <th scope="col">Última carga</th>
+              <th scope="col" className="num">Liberados</th>
+            </tr>
+          </thead>
+          <tbody>
+            {lista.length === 0 && <tr><td className="vazio" colSpan={4}>{views.length === 0 ? "Nenhuma view deste banco lê servidor vinculado." : "Nenhuma view com essa busca."}</td></tr>}
+            {lista.map((v) => (
+              <tr key={`${v.esquema}.${v.nome}`} className="clic" tabIndex={0} onClick={() => onAbrir(v)}
+                onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onAbrir(v); } }}
+                title="Escolher quem acessa esta view">
+                <td className="nome"><b>{v.nome}</b><span>{v.esquema} · {v.servidores.join(", ") || "servidor vinculado"}{v.indireta ? " · por outra view" : ""}</span></td>
+                <td><PillView v={v} /></td>
+                <td className="quando">
+                  {v.view_usuario ? <span>ao vivo · {v.view_usuario}</span>
+                    : v.liberada ? <span>{v.ultima_carga ? `${fmtDataHora(v.ultima_carga)} · ${fmtInt(v.linhas ?? 0)} linhas` : "ainda não carregou"}</span> : <span className="meta">—</span>}
+                </td>
+                <td className={`num ${v.concedidos.length === 0 ? "zero" : ""}`}>{fmtInt(v.concedidos.length)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="meta">Clique numa view para escolher os logins que podem consultá-la.</p>
+    </div>
+  );
+}
+
+function DetalheView({
+  v, dados, setupOk, onVoltar, onMudou,
+}: {
+  v: ViewErp; dados: Visao; setupOk: boolean; onVoltar: () => void; onMudou: () => Promise<void>;
+}) {
+  const [marcados, setMarcados] = useState<Set<string>>(() => new Set(v.concedidos));
+  const [filtro, setFiltro] = useState("");
+  const [pedidoPor, setPedidoPor] = useState("");
+  const [motivo, setMotivo] = useState("");
+  const [ocupado, setOcupado] = useState<string | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [erro, setErro] = useState<string | null>(null);
+  const [confirmaDesfazer, setConfirmaDesfazer] = useState(false);
+  // 16/11/2026: liberar e recarregar rodam em segundo plano no servidor (view grande leva minutos);
+  // enquanto roda, a gaveta pergunta o estado a cada 5 s.
+  const [andamento, setAndamento] = useState<boolean>(!!v.liberando);
+
+  useEffect(() => { setMarcados(new Set(v.concedidos)); }, [v.concedidos]);
+
+  // Quem já lê pelo papel no banco (db_datareader / escrita / dono) ou por ser sysadmin:
+  // com a view liberada, essas pessoas consultam sem GRANT individual.
+  const pelosPapeis = useMemo(
+    () => dados.logins
+      .filter((x) => !x.desativado && (x.sysadmin || x.bancos.some((b) => b.banco === v.banco && (b.papel === "leitura" || b.papel === "escrita" || b.papel === "dono"))))
+      .map((x) => x.login)
+      .sort((a, b) => a.localeCompare(b, "pt-BR")),
+    [dados.logins, v.banco],
+  );
+  const atuais = useMemo(() => new Set(v.concedidos), [v.concedidos]);
+  // Kevin, 18/11/2026: marcar não muda a linha de lugar (antes o marcado pulava para o topo no clique).
+  // No topo fica só quem JÁ tem a view liberada (o que está gravado); o resto segue em ordem alfabética.
+  const candidatos = useMemo(() => {
+    const q = semAcento(filtro.trim());
+    return dados.logins
+      .filter((x) => x.tipo !== "grupo" && !x.sysadmin)
+      .filter((x) => !q || semAcento(x.login).includes(q) || semAcento(x.pessoa?.nome ?? "").includes(q))
+      .sort((a, b) => (Number(atuais.has(b.login)) - Number(atuais.has(a.login))) || a.login.localeCompare(b.login, "pt-BR"));
+  }, [dados.logins, filtro, atuais]);
+
+  const mudou = marcados.size !== atuais.size || [...marcados].some((l) => !atuais.has(l));
+  const podeEditar = dados.pode_editar && setupOk;
+  const auditoriaOk = pedidoPor.trim().length >= 2 && motivo.trim().length >= 3;
+
+  async function rodar(nome: string, fn: () => Promise<string | null>) {
+    setOcupado(nome);
+    setErro(null);
+    setMsg(null);
+    try {
+      const m = await fn();
+      if (m) setMsg(m);
+      await onMudou();
+    } catch (e) {
+      setErro(e instanceof Error ? e.message : "Falhou");
+    } finally {
+      setOcupado(null);
+    }
+  }
+
+  const rota = `/views-erp/${encodeURIComponent(v.banco)}/${encodeURIComponent(v.esquema)}/${encodeURIComponent(v.nome)}`;
+  // 16/11/2026: liberação ao vivo -- o usuário consulta a view NOME_USUARIO, criada ao lado desta; sem tabela e sem recarga.
+  const aoVivo = v.modo === "usuario";
+  const nomeUsuario = `${v.banco}.${v.esquema}.${v.view_usuario ?? `${v.nome}_USUARIO`}`;
+  const [copiado, setCopiado] = useState(false);
+
+  useEffect(() => {
+    if (!andamento) return;
+    let vivo = true;
+    const id = window.setInterval(async () => {
+      try {
+        const e = await api<{ estado: string; linhas: number | null; segundos: number | null; erro: string | null }>(`${rota}/estado`);
+        if (!vivo || e.estado === "liberando") return;
+        setAndamento(false);
+        if (e.estado === "liberada" && !e.erro) setMsg(`Pronto: ${fmtInt(e.linhas ?? 0)} linhas carregadas em ${fmtInt(e.segundos ?? 0)} s.`);
+        else setErro(e.erro ? `Não terminou: ${e.erro}` : "A liberação não terminou. Salve de novo para concluir.");
+        await onMudou();
+      } catch {
+        // rede/replica: tenta no proximo ciclo
+      }
+    }, 5000);
+    return () => { vivo = false; window.clearInterval(id); };
+  }, [andamento, rota, onMudou]);
+
+  return (
+    <div className="detalhe">
+      <div className="acoes">
+        <button type="button" className="btn" onClick={onVoltar}>← Views de {v.banco}</button>
+      </div>
+      {!v.liberada && (
+        <p className="aviso">
+          <IconInfo size={15} className="mt-[1px] shrink-0" />
+          <span>
+            Esta view lê o servidor vinculado direto: quem não tem acesso a ele toma erro. Ao liberar o primeiro login, é criada ao lado a
+            view <code>{`${v.nome}_USUARIO`}</code>: é ela que o usuário consulta, ao vivo, sem acesso ao servidor vinculado. Esta view não é alterada.
+          </span>
+        </p>
+      )}
+      {andamento && (
+        <p className="aviso" role="status">
+          <IconInfo size={15} className="mt-[1px] shrink-0" />
+          <span>Carregando a view do servidor vinculado… view grande leva alguns minutos. Pode fechar a gaveta: continua rodando no servidor.</span>
+        </p>
+      )}
+      {!andamento && v.incompleta && (
+        <p className="erro" role="alert">A liberação desta view parou no meio: a tabela não ficou pronta e a view ainda lê o servidor direto. Clique em Concluir liberação.</p>
+      )}
+      {aoVivo && (
+        <p className="aviso" role="status">
+          <IconInfo size={15} className="mt-[1px] shrink-0" />
+          <span>
+            Quem está liberado consulta <code>{nomeUsuario}</code>, ao vivo.{" "}
+            <button type="button" className="btn"
+              onClick={() => { void navigator.clipboard?.writeText(nomeUsuario).then(() => { setCopiado(true); window.setTimeout(() => setCopiado(false), 2000); }); }}>
+              {copiado ? "Copiado" : "Copiar nome"}
+            </button>
+          </span>
+        </p>
+      )}
+      {v.erro && !aoVivo && <p className="erro" role="alert">Última carga com erro: {v.erro}</p>}
+      {erro && <p className="erro" role="alert">{erro}</p>}
+      {msg && <p className="ok-msg" role="status">{msg}</p>}
+
+      <div className="bloco">
+        <h3>Situação</h3>
+        <dl className="fatos">
+          <div><dt>Lê</dt><dd>{aoVivo ? `${v.servidores.join(", ") || "o servidor vinculado"} direto; os liberados consultam ao vivo pela view ${v.view_usuario}`
+            : v.liberada ? `a tabela ${v.tabela} (cópia de ${v.servidores.join(", ") || "servidor vinculado"})` : `${v.servidores.join(", ") || "o servidor vinculado"} direto`}</dd></div>
+          {v.indireta && <div><dt>Chega no servidor por</dt><dd>{(v.via ?? []).join(", ") || "outra view"}</dd></div>}
+          {v.liberada && !aoVivo && <div><dt>Última carga</dt><dd>{v.ultima_carga ? `${fmtDataHora(v.ultima_carga)} · ${fmtInt(v.linhas ?? 0)} linhas · ${fmtInt(v.segundos ?? 0)} s` : "ainda não carregou"}</dd></div>}
+          {v.liberada && <div><dt>Liberada</dt><dd>{[v.liberada_em ? fmtDataHora(v.liberada_em) : null, v.liberada_por].filter(Boolean).join(" · ") || "—"}</dd></div>}
+          {v.liberada && <div><dt>Pedido por</dt><dd>{v.pedido_por ?? "—"}{v.motivo ? ` · ${v.motivo}` : ""}</dd></div>}
+        </dl>
+      </div>
+
+      <div className="bloco">
+        <h3>Liberados nesta view · {fmtInt(marcados.size)}</h3>
+        <p className="meta">
+          {aoVivo || !v.liberada ? `Acesso só à view ${v.view_usuario ?? `${v.nome}_USUARIO`} (GRANT SELECT).` : "Acesso só a esta view (GRANT SELECT)."}{" "}
+          Quem ainda não tem usuário no banco {v.banco} ganha um, sem papel nenhum.
+        </p>
+        <label className="busca">
+          <IconSearch size={14} />
+          <input value={filtro} onChange={(e) => setFiltro(e.target.value)} placeholder="Filtrar login ou pessoa" aria-label="Filtrar login ou pessoa" />
+        </label>
+        <ul className="lista-ls">
+          {candidatos.map((x) => (
+            <li key={x.login}>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={marcados.has(x.login)}
+                  disabled={!podeEditar || !!ocupado}
+                  onChange={(e) => {
+                    const n = new Set(marcados);
+                    if (e.target.checked) n.add(x.login); else n.delete(x.login);
+                    setMarcados(n);
+                  }}
+                />
+                <span className="ls-nome">{x.login}</span>
+                <span className="ls-meta">
+                  {[x.pessoa?.nome, x.desativado ? "desativado" : null, pelosPapeis.includes(x.login) ? `já lê ${v.banco} pelo papel` : null].filter(Boolean).join(" · ") || (x.tipo === "windows" ? "login do Windows" : "")}
+                </span>
+              </label>
+            </li>
+          ))}
+        </ul>
+        {podeEditar && (
+          <>
+            <div className="form-grid">
+              <label className="campo"><span>Pedido por</span><input value={pedidoPor} onChange={(e) => setPedidoPor(e.target.value)} maxLength={200} placeholder="quem pediu o acesso" /></label>
+              <label className="campo"><span>Motivo</span><input value={motivo} onChange={(e) => setMotivo(e.target.value)} maxLength={500} placeholder="para que precisa / chamado" /></label>
+            </div>
+            <div className="acoes">
+              <button type="button" className="btn btn-primario" disabled={(!mudou && !v.incompleta) || (marcados.size === 0 && !v.liberada) || !auditoriaOk || !!ocupado || andamento}
+                title={!auditoriaOk ? "Preencha Pedido por e Motivo: ficam no histórico" : undefined}
+                onClick={() => void rodar("salvar", async () => {
+                  const r = await api<{ feitos: string[]; em_andamento?: boolean; view_usuario?: string | null }>(`${rota}/acessos`, {
+                    method: "PUT",
+                    body: JSON.stringify({ logins: [...marcados], pedido_por: pedidoPor.trim(), motivo: motivo.trim() }),
+                  });
+                  if (r.em_andamento) { setAndamento(true); return null; }
+                  const feito = r.feitos.length ? r.feitos.join(" · ") : "Nada mudou.";
+                  return r.view_usuario ? `${feito} · O usuário consulta ${v.banco}.${v.esquema}.${r.view_usuario}` : feito;
+                })}>
+                {ocupado === "salvar" ? "Salvando…" : v.incompleta ? "Concluir liberação" : "Salvar acessos"}
+              </button>
+              {v.liberada && !aoVivo && (
+                <button type="button" className="btn" disabled={!!ocupado || andamento}
+                  onClick={() => void rodar("recarregar", async () => { await api(`${rota}/recarregar`, { method: "POST" }); setAndamento(true); return null; })}>
+                  {ocupado === "recarregar" ? "Recarregando…" : "Recarregar agora"}
+                </button>
+              )}
+              {(v.liberada || v.incompleta) && !confirmaDesfazer && (
+                <button type="button" className="btn btn-perigo-suave" disabled={!!ocupado || andamento} onClick={() => setConfirmaDesfazer(true)}>
+                  Desfazer liberação
+                </button>
+              )}
+            </div>
+            {(v.liberada || v.incompleta) && confirmaDesfazer && (
+              <p className="erro" role="alert">
+                <span>{aoVivo
+                  ? `A view ${v.view_usuario} é apagada: quem consulta por ela perde o acesso. A view original não muda. O motivo acima vai para o histórico.`
+                  : "A view volta a ler o servidor vinculado direto: quem não tem acesso a ele volta a tomar erro. O motivo acima vai para o histórico."}</span>
+                <button type="button" className="btn btn-perigo-suave" disabled={motivo.trim().length < 3 || !!ocupado}
+                  onClick={() => void rodar("desfazer", async () => {
+                    await api(`${rota}/desfazer`, { method: "POST", body: JSON.stringify({ motivo: motivo.trim() }) });
+                    setConfirmaDesfazer(false);
+                    return aoVivo ? "Liberação desfeita: a view _USUARIO foi apagada." : "Liberação desfeita: a view voltou a ler o servidor vinculado.";
+                  })}>
+                  {ocupado === "desfazer" ? "Desfazendo…" : "Confirmar"}
+                </button>
+                <button type="button" className="btn" onClick={() => setConfirmaDesfazer(false)}>Cancelar</button>
+              </p>
+            )}
+          </>
+        )}
+        {!dados.pode_editar && <p className="meta">Somente visualização: liberar exige o nível Edição.</p>}
+      </div>
+
+      {v.liberada && !aoVivo && (
+        <div className="bloco">
+          <h3>Já consultam pelo papel no banco · {fmtInt(pelosPapeis.length)}</h3>
+          <p className="meta">Leitura, escrita ou dono em {v.banco}, ou sysadmin: com a view liberada, leem sem acesso individual.</p>
+          <p className="quem">{pelosPapeis.join(", ") || "ninguém"}</p>
+        </div>
+      )}
     </div>
   );
 }

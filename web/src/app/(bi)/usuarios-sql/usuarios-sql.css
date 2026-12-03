@@ -55,9 +55,11 @@ html.dark .usql{
 .usql .btn{display:inline-flex; align-items:center; gap:8px; min-height:36px; padding:0 14px; border-radius:10px; border:1px solid var(--border);
   background:var(--card); font-size:12.5px; font-weight:600; color:var(--foreground); cursor:pointer; white-space:nowrap;
   transition:background-color .15s ease-out, border-color .15s ease-out}
-.usql .btn:hover{background:var(--surface-2)}
+.usql .btn:hover:not(:disabled){background:var(--surface-2)}
 .usql .btn:focus-visible{outline:2px solid var(--primary); outline-offset:2px}
 .usql .btn:disabled{opacity:.5; cursor:default}
+/* acoes em lote: a cor nao esmaece com ninguem marcado (Kevin, 07/11) */
+.usql .lote .btn:disabled{opacity:1; cursor:not-allowed}
 .usql .btn-primario{background:var(--primary); border-color:var(--primary); color:#fff}
 .usql .btn-primario:hover:not(:disabled){background:color-mix(in oklab, var(--primary) 85%, #000); border-color:color-mix(in oklab, var(--primary) 85%, #000)}
 .usql .btn-perigo{background:var(--u-danger); border-color:var(--u-danger); color:#fff}
@@ -67,13 +69,25 @@ html.dark .usql{
 .usql .btn-excel{background:#217346; border-color:#217346; color:#fff}
 .usql .btn-excel:hover:not(:disabled){background:#1a5c37; border-color:#1a5c37}
 .usql .btn-excel:focus-visible{outline-color:#217346}
-.usql .btn-perigo-suave:hover{background:var(--u-crit-bg)}
+.usql .btn-perigo-suave:hover:not(:disabled){background:var(--u-crit-bg)}
 
 /* ---------------------------------------------------------------- avisos */
 .usql .erro{border-radius:12px; padding:10px 14px; font-size:13px; background:var(--color-status-danger-bg, #fde6ee);
   color:var(--color-status-danger-fg, #8b0836); border:1px solid color-mix(in oklab, var(--color-status-danger-fg, #8b0836) 25%, transparent)}
 .usql .erro.destaque{display:flex; align-items:center; justify-content:space-between; gap:12px; margin:0}
 .usql .erro.destaque .btn{min-height:30px; border-color:currentColor}
+.usql .aviso.destaque{align-items:center; justify-content:space-between; gap:12px; margin:0; font-size:13px}
+.usql .aviso.destaque .btn{min-height:30px}
+/* acao em lote: barra acima da tabela, marcacao na primeira coluna */
+.usql .lote{min-height:53px; box-sizing:border-box; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px 12px; padding:8px 14px;
+  border-bottom:1px solid var(--border-subtle); background:var(--surface-2)}
+.usql .lote .meta b{color:var(--foreground)}
+.usql .lote-conf{flex:1 1 320px; min-width:0; font-size:13px}
+.usql .lote-nomes{display:flex; flex-wrap:wrap; gap:4px 12px; max-height:96px; overflow:auto; margin:6px 0 0; padding:0; list-style:none; font-size:12px; color:var(--muted-foreground)}
+.usql .lote-res{display:flex; flex-direction:column; gap:6px; padding:8px 14px 0}
+.usql .lote-res ul{margin:4px 0 0; padding-left:18px}
+.usql .tab th.marca, .usql .tab td.marca{width:34px; padding:0 0 0 10px; cursor:default}
+.usql .tab .marca input{display:block; width:15px; height:15px; margin:0; cursor:pointer}
 .usql .ok-msg{border-radius:12px; padding:10px 14px; font-size:13px; background:var(--u-good-bg); color:var(--u-good);
   border:1px solid color-mix(in oklab, var(--u-good) 25%, transparent)}
 .usql .aviso{display:flex; gap:8px; align-items:flex-start; border-radius:10px; padding:8px 12px; font-size:12px;
